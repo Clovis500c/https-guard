@@ -1,0 +1,542 @@
+//! An HTTPS client for links you don't fully control (a catalog, a plugin, a link pasted by a user): HTTPS only, public
+//! addresses only (no localhost, no LAN, even through DNS), redirects only within the first host, no cookies, no proxy,
+//! bounded size and time. Credentials never show in `Debug`, and errors leave the link out.
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+const MAX_BODY: usize = 2 << 20;
+const MAX_SENT: usize = 1 << 20;
+const MAX_HEADERS: usize = 32;
+const MAX_REDIRECTS: usize = 5;
+const TIMEOUT: Duration = Duration::from_secs(15);
+const METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
+/// Headers a caller can't set: the client's own, or ones that would carry an identity or smuggle a request.
+const FORBIDDEN: [&str; 7] = [
+    "cookie",
+    "host",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "proxy-authorization",
+    "origin",
+];
+
+#[derive(Clone, Default)]
+pub struct Request {
+    pub url: String,
+    /// `GET` when none.
+    pub method: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for Request {
+    // Header values and the link's query can hold a key: names, lengths and the link up to its query only.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("Request")
+            .field(
+                "url",
+                &self.url.split(['?', '#']).next().unwrap_or_default(),
+            )
+            .field("method", &self.method)
+            .field("headers", &names)
+            .field("body", &self.body.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+impl fmt::Debug for Response {
+    // A body can hold a token (a sign-in answer): its length only.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("content_type", &self.content_type)
+            .field("body", &self.body.len())
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub enum Error {
+    /// Refused by this client's rules, before or during the request. The words say which rule.
+    Refused(String),
+    /// The network, TLS or the timeout failed. The link is left out: its query may hold a key.
+    Failed(reqwest::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Refused(why) => f.write_str(why),
+            Error::Failed(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Refused(_) => None,
+            Error::Failed(error) => Some(error),
+        }
+    }
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        Error::Failed(error.without_url())
+    }
+}
+
+fn refuse<T>(why: impl Into<String>) -> Result<T, Error> {
+    Err(Error::Refused(why.into()))
+}
+
+/// Host of an `https://` link without a user name or password in it, lowercase. None for anything else.
+pub fn https_host(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    (u.scheme() == "https" && u.username().is_empty() && u.password().is_none())
+        .then(|| u.host_str().map(str::to_lowercase))
+        .flatten()
+}
+
+/// Public internet address: not this computer, the LAN, link-local, multicast, documentation or reserved ranges, nor
+/// an IPv6 address that carries one of those.
+pub fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            // Also shared (100.64/10), "this network" (0/8), benchmarking (198.18/15), protocol (192.0.0/24) and reserved
+            // (240/4) ranges.
+            let other = a == 0
+                || a >= 240
+                || (a == 100 && (b & 0xC0) == 64)
+                || (a == 198 && (b & 0xFE) == 18)
+                || (a == 192 && b == 0 && c == 0);
+            !(v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || other)
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            let internal = v.is_loopback()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || (s[0] & 0xFE00) == 0xFC00
+                || (s[0] & 0xFFC0) == 0xFE80
+                || (s[0] & 0xFFC0) == 0xFEC0
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1);
+            !internal && carried_ipv4(s).is_none_or(|inner| public(IpAddr::V4(inner)))
+        }
+    }
+}
+
+/// The IPv4 address an IPv6 one stands for: mapped (`::ffff:`), compatible (`::`), NAT64 (`64:ff9b::`) or 6to4 (`2002:`).
+fn carried_ipv4(s: [u16; 8]) -> Option<Ipv4Addr> {
+    let address = |high: u16, low: u16| Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
+    match s {
+        [0, 0, 0, 0, 0, 0 | 0xffff, high, low] => Some(address(high, low)),
+        [0x64, 0xff9b, 0, 0, 0, 0, high, low] => Some(address(high, low)),
+        [0x2002, high, low, ..] => Some(address(high, low)),
+        _ => None,
+    }
+}
+
+/// DNS that only answers public addresses: a public name can't be pointed at the LAN.
+struct PublicOnly;
+
+impl Resolve for PublicOnly {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|a| public(a.ip()))
+                .collect();
+            if found.is_empty() {
+                return Err(format!("{host} has no public address").into());
+            }
+            Ok(Box::new(found.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Build it once and reuse it: it keeps its connections open.
+pub struct Client {
+    inner: reqwest::Client,
+    max_body: usize,
+    /// Tests only: plain http and loopback, for a local server.
+    loose: bool,
+}
+
+impl Client {
+    /// Answers up to 2 MB, 15 s per request, 5 redirects at most.
+    pub fn new() -> Result<Self, Error> {
+        Self::build(false)
+    }
+
+    fn build(loose: bool) -> Result<Self, Error> {
+        let mut builder = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let first = attempt.previous().first().and_then(|u| u.host_str());
+                if attempt.previous().len() >= MAX_REDIRECTS || attempt.url().host_str() != first {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .user_agent(concat!(
+                env!("CARGO_PKG_NAME"),
+                "/",
+                env!("CARGO_PKG_VERSION")
+            ));
+        if !loose {
+            builder = builder.https_only(true).dns_resolver(Arc::new(PublicOnly));
+        }
+        Ok(Self {
+            inner: builder.build()?,
+            max_body: MAX_BODY,
+            loose,
+        })
+    }
+
+    /// Accept answers up to `bytes` instead of 2 MB.
+    pub fn max_body(mut self, bytes: usize) -> Self {
+        self.max_body = bytes;
+        self
+    }
+
+    /// The request, if it keeps to the rules. A redirect to another host is not followed: its answer (a 3xx) comes back.
+    pub async fn fetch(&self, req: &Request) -> Result<Response, Error> {
+        let Ok(url) = reqwest::Url::parse(&req.url) else {
+            return refuse("Bad link");
+        };
+        let Some(host) = url.host_str().map(str::to_lowercase) else {
+            return refuse("Bad link");
+        };
+        if !self.loose {
+            if https_host(&req.url).is_none() {
+                return refuse("Only https:// links, without a user name or password");
+            }
+            // An address written out is never looked up, so `PublicOnly` never sees it: checked here.
+            if host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| !public(ip))
+            {
+                return refuse("Only public addresses");
+            }
+        }
+        let method = req.method.as_deref().unwrap_or("GET").to_uppercase();
+        if !METHODS.contains(&method.as_str()) {
+            return refuse("Bad method");
+        }
+        if req.body.as_ref().is_some_and(|b| b.len() > MAX_SENT) {
+            return refuse("Request body over 1 MB");
+        }
+        if req.headers.len() > MAX_HEADERS {
+            return refuse("Too many headers");
+        }
+        let Ok(method) = reqwest::Method::from_bytes(method.as_bytes()) else {
+            return refuse("Bad method");
+        };
+        let mut r = self.inner.request(method, url);
+        for (k, v) in &req.headers {
+            let name = k.to_lowercase();
+            if FORBIDDEN.contains(&name.as_str()) || name.starts_with("sec-") {
+                return refuse(format!("Header not allowed: {k}"));
+            }
+            r = r.header(k.as_str(), v.as_str());
+        }
+        if let Some(b) = &req.body {
+            r = r.body(b.clone());
+        }
+        let mut resp = r.send().await?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > self.max_body {
+                return refuse(format!("Answer over {} bytes", self.max_body));
+            }
+        }
+        Ok(Response {
+            status,
+            content_type,
+            body,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(url: impl Into<String>) -> Request {
+        Request {
+            url: url.into(),
+            ..Request::default()
+        }
+    }
+
+    /// Every message of an error and its sources.
+    fn chain(e: &Error) -> String {
+        let mut out = format!("{e} {e:?}");
+        let mut source = std::error::Error::source(e);
+        while let Some(s) = source {
+            out.push_str(&format!(" / {s}"));
+            source = s.source();
+        }
+        out
+    }
+
+    #[test]
+    fn only_https_hosts_and_public_addresses() {
+        assert_eq!(
+            https_host("https://API.example.com/x?y=1").as_deref(),
+            Some("api.example.com")
+        );
+        assert!(https_host("http://api.example.com/").is_none());
+        assert!(https_host("https://user:pw@api.example.com/").is_none());
+        assert!(https_host("file:///C:/x").is_none());
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.2",
+            "192.168.1.10",
+            "172.16.0.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:192.168.0.1",
+            "0.0.0.0",
+            "198.18.0.1",
+            "192.0.0.8",
+            "240.0.0.1",
+            "::c0a8:101",
+            "64:ff9b::c0a8:101",
+            "64:ff9b:1::1",
+            "2002:c0a8:101::1",
+            "fec0::1",
+        ] {
+            assert!(!public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "64:ff9b::808:808",
+            "2002:808:808::1",
+        ] {
+            assert!(public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_before_any_request() {
+        let client = Client::new().unwrap();
+        for url in [
+            "http://example.com/",
+            "https://user:pw@example.com/",
+            "ftp://example.com/",
+            "not a link",
+        ] {
+            assert!(
+                matches!(client.fetch(&get(url)).await, Err(Error::Refused(_))),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://127.0.0.1/",
+            "https://192.168.1.1/admin",
+            "https://[::1]/",
+            "https://2130706433/",
+            "https://[::ffff:10.0.0.1]/",
+        ] {
+            let e = client.fetch(&get(url)).await.unwrap_err().to_string();
+            assert!(e.contains("public"), "{url}: {e}");
+        }
+        let big = Request {
+            body: Some(vec![0; MAX_SENT + 1]),
+            ..get("https://example.com/")
+        };
+        let trace = Request {
+            method: Some("TRACE".into()),
+            ..get("https://example.com/")
+        };
+        let many = Request {
+            headers: vec![("x-a".into(), "1".into()); MAX_HEADERS + 1],
+            ..get("https://example.com/")
+        };
+        for req in [big, trace, many] {
+            assert!(
+                matches!(client.fetch(&req).await, Err(Error::Refused(_))),
+                "{req:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_that_points_inside_is_refused_and_the_error_holds_no_key() {
+        let req = Request {
+            headers: vec![("Authorization".into(), "Bearer SECRET-bearer".into())],
+            ..get("https://localhost:9/v1?key=SECRET-query")
+        };
+        let e = Client::new().unwrap().fetch(&req).await.unwrap_err();
+        let all = chain(&e);
+        assert!(
+            matches!(e, Error::Failed(_)) && all.contains("no public address"),
+            "{all}"
+        );
+        assert!(
+            !all.contains("SECRET") && !format!("{req:?}").contains("SECRET"),
+            "{all} {req:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetches_and_refuses_big_answers_and_bad_headers() {
+        let mut server = mockito::Server::new_async().await;
+        let ok = server
+            .mock("GET", "/v1")
+            .with_header("content-type", "application/json")
+            .with_body("{\"a\":1}")
+            .create_async()
+            .await;
+        let big = server
+            .mock("GET", "/big")
+            .with_body(vec![b'x'; MAX_BODY + 10])
+            .expect(2)
+            .create_async()
+            .await;
+        let client = Client::build(true).unwrap();
+        let r = client
+            .fetch(&get(format!("{}/v1", server.url())))
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.status, r.body.as_slice(), r.content_type.as_deref()),
+            (200, b"{\"a\":1}".as_slice(), Some("application/json"))
+        );
+        assert!(matches!(
+            client.fetch(&get(format!("{}/big", server.url()))).await,
+            Err(Error::Refused(_))
+        ));
+        assert!(
+            Client::build(true)
+                .unwrap()
+                .max_body(MAX_BODY + 10)
+                .fetch(&get(format!("{}/big", server.url())))
+                .await
+                .is_ok()
+        );
+        for header in ["Cookie", "Host", "Transfer-Encoding", "Sec-Fetch-Site"] {
+            let req = Request {
+                headers: vec![(header.into(), "x".into())],
+                ..get(format!("{}/v1", server.url()))
+            };
+            assert!(
+                matches!(client.fetch(&req).await, Err(Error::Refused(_))),
+                "{header}"
+            );
+        }
+        ok.assert_async().await;
+        big.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn redirects_stay_on_the_first_host_and_never_carry_a_credential_away() {
+        let mut server = mockito::Server::new_async().await;
+        let port = server.socket_address().port();
+        let hop = server
+            .mock("GET", "/hop")
+            .with_status(302)
+            .with_header("location", "/v1")
+            .create_async()
+            .await;
+        let v1 = server
+            .mock("GET", "/v1")
+            .with_body("here")
+            .create_async()
+            .await;
+        // Same server, another host name: not followed.
+        let away = server
+            .mock("GET", "/away")
+            .with_status(302)
+            .with_header("location", &format!("http://localhost:{port}/landing"))
+            .create_async()
+            .await;
+        let landing = server
+            .mock("GET", "/landing")
+            .expect(0)
+            .create_async()
+            .await;
+        let endless = server
+            .mock("GET", "/loop")
+            .with_status(302)
+            .with_header("location", "/loop")
+            .expect_at_most(MAX_REDIRECTS + 1)
+            .create_async()
+            .await;
+        let client = Client::build(true).unwrap();
+        assert_eq!(
+            client
+                .fetch(&get(format!("{}/hop", server.url())))
+                .await
+                .unwrap()
+                .body,
+            b"here"
+        );
+        let with_key = Request {
+            headers: vec![("Authorization".into(), "Bearer SECRET".into())],
+            ..get(format!("{}/away", server.url()))
+        };
+        assert_eq!(client.fetch(&with_key).await.unwrap().status, 302);
+        assert_eq!(
+            client
+                .fetch(&get(format!("{}/loop", server.url())))
+                .await
+                .unwrap()
+                .status,
+            302
+        );
+        for mock in [hop, v1, away, landing, endless] {
+            mock.assert_async().await;
+        }
+    }
+
+    #[test]
+    fn a_response_body_never_shows_in_debug() {
+        let r = Response {
+            status: 200,
+            content_type: None,
+            body: b"{\"access_token\":\"SECRET\"}".to_vec(),
+        };
+        assert!(!format!("{r:?}").contains("SECRET"));
+    }
+}

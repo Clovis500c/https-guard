@@ -1,0 +1,18 @@
+[package]
+name = "https-guard"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/Clovis500c/https-guard"
+description = "An HTTPS client for links you don't control: public addresses only, redirects kept on one host, bounded size and time."
+keywords = ["http", "ssrf", "https", "client", "security"]
+categories = ["network-programming", "web-programming::http-client"]
+
+[dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls"] }
+tokio = { version = "1.54.2", features = ["net"] }
+
+[dev-dependencies]
+mockito = "1.7.2"
+tokio = { version = "1.54.2", features = ["macros", "rt"] }
