@@ -1,6 +1,7 @@
 //! An HTTPS client for links you don't fully control (a catalog, a plugin, a link pasted by a user): HTTPS only, public
 //! addresses only (no localhost, no LAN, even through DNS), redirects only within the first host, no cookies, no proxy,
-//! bounded size and time. Credentials never show in `Debug`, and errors leave the link out.
+//! bounded size and time. Credentials never show in `Debug`, and errors leave the link out. `fetch` reads a whole
+//! answer; `stream` reads a long one piece by piece as it comes (an AI's answer), with the same rules.
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::fmt;
@@ -13,6 +14,8 @@ const MAX_SENT: usize = 1 << 20;
 const MAX_HEADERS: usize = 32;
 const MAX_REDIRECTS: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_STREAM: usize = 64 << 20;
+const IDLE: Duration = Duration::from_secs(60);
 const METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
 /// Headers a caller can't set: the client's own, or ones that would carry an identity or smuggle a request.
 const FORBIDDEN: [&str; 7] = [
@@ -182,19 +185,22 @@ impl Resolve for PublicOnly {
 pub struct Client {
     inner: reqwest::Client,
     max_body: usize,
+    max_stream: usize,
+    idle: Duration,
     /// Tests only: plain http and loopback, for a local server.
     loose: bool,
 }
 
 impl Client {
-    /// Answers up to 2 MB, 15 s per request, 5 redirects at most.
+    /// Answers up to 2 MB, 15 s per request, 5 redirects at most. A stream: 15 s to its status, then up to 60 s between
+    /// two pieces and 64 MB in all.
     pub fn new() -> Result<Self, Error> {
         Self::build(false)
     }
 
     fn build(loose: bool) -> Result<Self, Error> {
+        // no time for the whole here: a stream has none, `fetch` sets its own
         let mut builder = reqwest::Client::builder()
-            .timeout(TIMEOUT)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let first = attempt.previous().first().and_then(|u| u.host_str());
@@ -215,6 +221,8 @@ impl Client {
         Ok(Self {
             inner: builder.build()?,
             max_body: MAX_BODY,
+            max_stream: MAX_STREAM,
+            idle: IDLE,
             loose,
         })
     }
@@ -225,8 +233,56 @@ impl Client {
         self
     }
 
+    /// Accept streams up to `bytes` in all instead of 64 MB.
+    pub fn max_stream(mut self, bytes: usize) -> Self {
+        self.max_stream = bytes;
+        self
+    }
+
+    /// Wait up to `wait` between two pieces of a stream instead of 60 s.
+    pub fn idle(mut self, wait: Duration) -> Self {
+        self.idle = wait;
+        self
+    }
+
     /// The request, if it keeps to the rules. A redirect to another host is not followed: its answer (a 3xx) comes back.
     pub async fn fetch(&self, req: &Request) -> Result<Response, Error> {
+        let mut resp = self.prepare(req)?.timeout(TIMEOUT).send().await?;
+        let (status, content_type) = head(&resp);
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > self.max_body {
+                return refuse(format!("Answer over {} bytes", self.max_body));
+            }
+        }
+        Ok(Response {
+            status,
+            content_type,
+            body,
+        })
+    }
+
+    /// The request, if it keeps to the rules, with its answer read as it comes: no time for the whole, only for the
+    /// status and between two pieces. Dropping the `Stream` closes the connection.
+    pub async fn stream(&self, req: &Request) -> Result<Stream, Error> {
+        let Ok(sent) = tokio::time::timeout(TIMEOUT, self.prepare(req)?.send()).await else {
+            return refuse(format!("No answer within {} s", TIMEOUT.as_secs()));
+        };
+        let resp = sent?;
+        let (status, content_type) = head(&resp);
+        Ok(Stream {
+            status,
+            content_type,
+            resp,
+            read: 0,
+            max: self.max_stream,
+            idle: self.idle,
+        })
+    }
+
+    /// The request built, once every rule is kept.
+    fn prepare(&self, req: &Request) -> Result<reqwest::RequestBuilder, Error> {
         let Ok(url) = reqwest::Url::parse(&req.url) else {
             return refuse("Bad link");
         };
@@ -270,25 +326,53 @@ impl Client {
         if let Some(b) = &req.body {
             r = r.body(b.clone());
         }
-        let mut resp = r.send().await?;
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            body.extend_from_slice(&chunk);
-            if body.len() > self.max_body {
-                return refuse(format!("Answer over {} bytes", self.max_body));
-            }
+        Ok(r)
+    }
+}
+
+fn head(resp: &reqwest::Response) -> (u16, Option<String>) {
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    (resp.status().as_u16(), content_type)
+}
+
+/// An answer being read. Its pieces are the bytes as they came, not lines: a line may arrive in two pieces.
+pub struct Stream {
+    pub status: u16,
+    pub content_type: Option<String>,
+    resp: reqwest::Response,
+    read: usize,
+    max: usize,
+    idle: Duration,
+}
+
+impl Stream {
+    /// The next piece, `None` at the end. Refused past the size of a stream or after the idle time with nothing new.
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        let Ok(piece) = tokio::time::timeout(self.idle, self.resp.chunk()).await else {
+            return refuse(format!("Nothing new for {} s", self.idle.as_secs()));
+        };
+        let Some(piece) = piece? else {
+            return Ok(None);
+        };
+        self.read += piece.len();
+        if self.read > self.max {
+            return refuse(format!("Stream over {} bytes", self.max));
         }
-        Ok(Response {
-            status,
-            content_type,
-            body,
-        })
+        Ok(Some(piece.to_vec()))
+    }
+}
+
+impl fmt::Debug for Stream {
+    // A piece can hold a token: the status and the type only.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stream")
+            .field("status", &self.status)
+            .field("content_type", &self.content_type)
+            .finish_non_exhaustive()
     }
 }
 
@@ -538,5 +622,103 @@ mod tests {
             body: b"{\"access_token\":\"SECRET\"}".to_vec(),
         };
         assert!(!format!("{r:?}").contains("SECRET"));
+    }
+
+    /// A local server that answers one request with `pieces`, each after its wait, as a chunked stream.
+    async fn slow_server(pieces: Vec<(Duration, Vec<u8>)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut asked = vec![0; 4096];
+            let _ = socket.read(&mut asked).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            for (wait, piece) in pieces {
+                tokio::time::sleep(wait).await;
+                let chunk = [
+                    format!("{:x}\r\n", piece.len()).into_bytes(),
+                    piece,
+                    b"\r\n".to_vec(),
+                ]
+                .concat();
+                // the client may have gone: a refused stream closes its end
+                if socket.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+        format!("http://{address}/stream")
+    }
+
+    async fn read_all(stream: &mut Stream) -> Result<Vec<u8>, Error> {
+        let mut all = vec![];
+        while let Some(piece) = stream.next().await? {
+            all.extend(piece);
+        }
+        Ok(all)
+    }
+
+    /// The plan's test: a stream longer than `fetch`'s 15 s and 2 MB reads to the end.
+    #[tokio::test]
+    async fn a_stream_past_the_time_and_size_of_a_fetch_reads_to_the_end() {
+        let piece = vec![b'x'; 512 * 1024];
+        let pieces = vec![(Duration::from_millis(2700), piece); 6];
+        let url = slow_server(pieces).await;
+        let client = Client::build(true).unwrap();
+        let started = std::time::Instant::now();
+        let mut stream = client.stream(&get(url)).await.unwrap();
+        assert_eq!(stream.status, 200);
+        assert_eq!(stream.content_type.as_deref(), Some("text/event-stream"));
+        let all = read_all(&mut stream).await.unwrap();
+        assert_eq!(all.len(), 6 * 512 * 1024);
+        assert!(all.len() > MAX_BODY && started.elapsed() > TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_stops_coming_or_grows_too_big_is_refused() {
+        let url = slow_server(vec![(Duration::from_millis(900), b"late".to_vec())]).await;
+        let client = Client::build(true)
+            .unwrap()
+            .idle(Duration::from_millis(200));
+        let mut stream = client.stream(&get(url)).await.unwrap();
+        let e = read_all(&mut stream).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::Refused(why) if why.starts_with("Nothing new")),
+            "{e}"
+        );
+        let url = slow_server(vec![(Duration::ZERO, vec![b'x'; 20])]).await;
+        let client = Client::build(true).unwrap().max_stream(10);
+        let mut stream = client.stream(&get(url)).await.unwrap();
+        let e = read_all(&mut stream).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::Refused(why) if why.starts_with("Stream over")),
+            "{e}"
+        );
+    }
+
+    /// A stream keeps every rule of `fetch`, and its `Debug` shows no piece.
+    #[tokio::test]
+    async fn a_stream_keeps_the_rules_of_a_fetch() {
+        let client = Client::new().unwrap();
+        for url in [
+            "http://example.com/",
+            "https://127.0.0.1/",
+            "https://user:pw@example.com/",
+        ] {
+            assert!(
+                matches!(client.stream(&get(url)).await, Err(Error::Refused(_))),
+                "{url}"
+            );
+        }
+        let url = slow_server(vec![(Duration::ZERO, b"SECRET-token".to_vec())]).await;
+        let stream = Client::build(true)
+            .unwrap()
+            .stream(&get(url))
+            .await
+            .unwrap();
+        assert!(!format!("{stream:?}").contains("SECRET"));
     }
 }

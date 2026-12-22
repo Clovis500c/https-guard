@@ -11,8 +11,8 @@ categories = ["network-programming", "web-programming::http-client"]
 
 [dependencies]
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls"] }
-tokio = { version = "1.54.2", features = ["net"] }
+tokio = { version = "1.54.2", features = ["net", "time"] }
 
 [dev-dependencies]
 mockito = "1.7.2"
-tokio = { version = "1.54.2", features = ["macros", "rt"] }
+tokio = { version = "1.54.2", features = ["macros", "rt", "io-util", "time"] }

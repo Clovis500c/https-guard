@@ -9,15 +9,20 @@ An HTTPS client for links you don't fully control: a catalog, a plugin's request
 - Redirects only within the first host, 5 at most: a credential header never travels to another host.
 - No cookies, no proxy, no `Host`, `Cookie`, `Origin`, `Sec-*` or framing headers from the caller.
 - Sent bodies up to 1 MB, answers up to 2 MB (`max_body` to change it), 15 s per request.
+- A long answer (an AI's) can be read as it comes with `stream`: the same rules, 15 s to the status, then up to
+  60 s between two pieces (`idle`) and 64 MB in all (`max_stream`). Dropping the stream closes the connection.
 - `Debug` never shows header values, a link's query or a body; errors leave the link out.
 
 ```rust
 let client = https_guard::Client::new()?;
 let req = https_guard::Request { url: "https://api.example.com/v1/items".into(), ..Default::default() };
 let res = client.fetch(&req).await?; // status, content_type, body bytes
+
+let mut stream = client.stream(&req).await?; // status, content_type, then the pieces
+while let Some(piece) = stream.next().await? { /* bytes as they came, not lines */ }
 ```
 
-What it does not do: stream answers, handle cookies or sign-ins, retry, or reach local servers (use a plain client for
+What it does not do: handle cookies or sign-ins, retry, or reach local servers (use a plain client for
 `localhost`).
 
 License: MIT.
