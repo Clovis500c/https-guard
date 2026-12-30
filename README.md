@@ -8,7 +8,7 @@ An HTTPS client for links you don't fully control: a catalog, a plugin's request
   (IPv6 forms that carry an IPv4 address included).
 - Redirects only within the first host, 5 at most: a credential header never travels to another host.
 - No cookies, no proxy, no `Host`, `Cookie`, `Origin`, `Sec-*` or framing headers from the caller.
-- Sent bodies up to 1 MB, answers up to 2 MB (`max_body` to change it), 15 s per request.
+- Sent bodies up to 1 MB (`max_sent` to change it), answers up to 2 MB (`max_body`), 15 s per request.
 - A long answer (an AI's) can be read as it comes with `stream`: the same rules, 15 s to the status, then up to
   60 s between two pieces (`idle`) and 64 MB in all (`max_stream`). Dropping the stream closes the connection.
 - `Debug` never shows header values, a link's query or a body; errors leave the link out.

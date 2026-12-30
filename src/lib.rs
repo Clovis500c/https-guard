@@ -184,6 +184,7 @@ impl Resolve for PublicOnly {
 /// Build it once and reuse it: it keeps its connections open.
 pub struct Client {
     inner: reqwest::Client,
+    max_sent: usize,
     max_body: usize,
     max_stream: usize,
     idle: Duration,
@@ -192,7 +193,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Answers up to 2 MB, 15 s per request, 5 redirects at most. A stream: 15 s to its status, then up to 60 s between
+    /// Bodies up to 1 MB, answers up to 2 MB, 15 s per request, 5 redirects at most. A stream: 15 s to its status, then up to 60 s between
     /// two pieces and 64 MB in all.
     pub fn new() -> Result<Self, Error> {
         Self::build(false)
@@ -220,11 +221,18 @@ impl Client {
         }
         Ok(Self {
             inner: builder.build()?,
+            max_sent: MAX_SENT,
             max_body: MAX_BODY,
             max_stream: MAX_STREAM,
             idle: IDLE,
             loose,
         })
+    }
+
+    /// Send bodies up to `bytes` instead of 1 MB. The 15 s of a request, or to the status of a stream, count the sending.
+    pub fn max_sent(mut self, bytes: usize) -> Self {
+        self.max_sent = bytes;
+        self
     }
 
     /// Accept answers up to `bytes` instead of 2 MB.
@@ -306,8 +314,8 @@ impl Client {
         if !METHODS.contains(&method.as_str()) {
             return refuse("Bad method");
         }
-        if req.body.as_ref().is_some_and(|b| b.len() > MAX_SENT) {
-            return refuse("Request body over 1 MB");
+        if req.body.as_ref().is_some_and(|b| b.len() > self.max_sent) {
+            return refuse(format!("Request body over {} bytes", self.max_sent));
         }
         if req.headers.len() > MAX_HEADERS {
             return refuse("Too many headers");
@@ -551,6 +559,37 @@ mod tests {
         }
         ok.assert_async().await;
         big.assert_async().await;
+    }
+
+    /// A chat sends its whole past each time, the files it read included.
+    #[tokio::test]
+    async fn a_larger_body_is_sent_only_when_asked_and_up_to_its_limit() {
+        const LARGER: usize = 4 << 20;
+        let mut server = mockito::Server::new_async().await;
+        let whole = server
+            .mock("POST", "/chat")
+            .match_request(|sent| sent.body().is_ok_and(|body| body.len() == LARGER))
+            .expect(2)
+            .create_async()
+            .await;
+        let link = format!("{}/chat", server.url());
+        let post = |bytes: usize| Request {
+            method: Some("POST".into()),
+            body: Some(vec![b'x'; bytes]),
+            ..get(link.clone())
+        };
+        let larger = Client::build(true).unwrap().max_sent(LARGER);
+        assert_eq!(larger.fetch(&post(LARGER)).await.unwrap().status, 200);
+        assert_eq!(larger.stream(&post(LARGER)).await.unwrap().status, 200);
+
+        let over = larger.stream(&post(LARGER + 1)).await.err().unwrap();
+        assert_eq!(over.to_string(), "Request body over 4194304 bytes");
+        let usual = Client::build(true).unwrap();
+        assert!(matches!(
+            usual.fetch(&post(MAX_SENT + 1)).await,
+            Err(Error::Refused(_))
+        ));
+        whole.assert_async().await;
     }
 
     #[tokio::test]
