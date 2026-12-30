@@ -14,8 +14,16 @@ const MAX_SENT: usize = 1 << 20;
 const MAX_HEADERS: usize = 32;
 const MAX_REDIRECTS: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// With `slow_upload`, the sending included.
+const MAX_WAIT: Duration = Duration::from_secs(120);
 const MAX_STREAM: usize = 64 << 20;
 const IDLE: Duration = Duration::from_secs(60);
+/// How the words of a refusal begin, where `Error` tells its kind.
+const NO_ANSWER: &str = "No answer within";
+const NOTHING_NEW: &str = "Nothing new for";
+const LARGE_REQUEST: &str = "Request body over";
+const LARGE_ANSWER: &str = "Answer over";
+const LARGE_STREAM: &str = "Stream over";
 const METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
 /// Headers a caller can't set: the client's own, or ones that would carry an identity or smuggle a request.
 const FORBIDDEN: [&str; 7] = [
@@ -77,6 +85,24 @@ pub enum Error {
     Refused(String),
     /// The network, TLS or the timeout failed. The link is left out: its query may hold a key.
     Failed(reqwest::Error),
+}
+
+impl Error {
+    /// Nothing came in time: no answer, or no new piece of a stream.
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            Error::Refused(why) => [NO_ANSWER, NOTHING_NEW]
+                .iter()
+                .any(|kind| why.starts_with(kind)),
+            Error::Failed(error) => error.is_timeout(),
+        }
+    }
+
+    /// The request, or its answer, is over the size this client takes.
+    pub fn is_too_large(&self) -> bool {
+        let kinds = [LARGE_REQUEST, LARGE_ANSWER, LARGE_STREAM];
+        matches!(self, Error::Refused(why) if kinds.iter().any(|kind| why.starts_with(kind)))
+    }
 }
 
 impl fmt::Display for Error {
@@ -185,6 +211,7 @@ impl Resolve for PublicOnly {
 pub struct Client {
     inner: reqwest::Client,
     max_sent: usize,
+    slow_upload: Option<u32>,
     max_body: usize,
     max_stream: usize,
     idle: Duration,
@@ -222,6 +249,7 @@ impl Client {
         Ok(Self {
             inner: builder.build()?,
             max_sent: MAX_SENT,
+            slow_upload: None,
             max_body: MAX_BODY,
             max_stream: MAX_STREAM,
             idle: IDLE,
@@ -233,6 +261,23 @@ impl Client {
     pub fn max_sent(mut self, bytes: usize) -> Self {
         self.max_sent = bytes;
         self
+    }
+
+    /// Wait longer for a request with a body: 15 s, and the time to send it at `bytes_per_second`, 2 minutes at most in
+    /// all. For the slowest connection to count with: 1 Mbit/s is 125,000.
+    pub fn slow_upload(mut self, bytes_per_second: u32) -> Self {
+        self.slow_upload = Some(bytes_per_second);
+        self
+    }
+
+    /// The longest wait for the whole answer of a `fetch`, or for the status of a stream.
+    fn wait(&self, req: &Request) -> Duration {
+        let Some(rate) = self.slow_upload else {
+            return TIMEOUT;
+        };
+        let bytes = req.body.as_ref().map_or(0, Vec::len) as u64;
+        let sending = Duration::from_secs(bytes.div_ceil(u64::from(rate.max(1))));
+        MAX_WAIT.min(TIMEOUT.saturating_add(sending))
     }
 
     /// Accept answers up to `bytes` instead of 2 MB.
@@ -255,13 +300,13 @@ impl Client {
 
     /// The request, if it keeps to the rules. A redirect to another host is not followed: its answer (a 3xx) comes back.
     pub async fn fetch(&self, req: &Request) -> Result<Response, Error> {
-        let mut resp = self.prepare(req)?.timeout(TIMEOUT).send().await?;
+        let mut resp = self.prepare(req)?.timeout(self.wait(req)).send().await?;
         let (status, content_type) = head(&resp);
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await? {
             body.extend_from_slice(&chunk);
             if body.len() > self.max_body {
-                return refuse(format!("Answer over {} bytes", self.max_body));
+                return refuse(format!("{LARGE_ANSWER} {} bytes", self.max_body));
             }
         }
         Ok(Response {
@@ -274,8 +319,9 @@ impl Client {
     /// The request, if it keeps to the rules, with its answer read as it comes: no time for the whole, only for the
     /// status and between two pieces. Dropping the `Stream` closes the connection.
     pub async fn stream(&self, req: &Request) -> Result<Stream, Error> {
-        let Ok(sent) = tokio::time::timeout(TIMEOUT, self.prepare(req)?.send()).await else {
-            return refuse(format!("No answer within {} s", TIMEOUT.as_secs()));
+        let wait = self.wait(req);
+        let Ok(sent) = tokio::time::timeout(wait, self.prepare(req)?.send()).await else {
+            return refuse(format!("{NO_ANSWER} {} s", wait.as_secs()));
         };
         let resp = sent?;
         let (status, content_type) = head(&resp);
@@ -315,7 +361,7 @@ impl Client {
             return refuse("Bad method");
         }
         if req.body.as_ref().is_some_and(|b| b.len() > self.max_sent) {
-            return refuse(format!("Request body over {} bytes", self.max_sent));
+            return refuse(format!("{LARGE_REQUEST} {} bytes", self.max_sent));
         }
         if req.headers.len() > MAX_HEADERS {
             return refuse("Too many headers");
@@ -361,14 +407,14 @@ impl Stream {
     /// The next piece, `None` at the end. Refused past the size of a stream or after the idle time with nothing new.
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, Error> {
         let Ok(piece) = tokio::time::timeout(self.idle, self.resp.chunk()).await else {
-            return refuse(format!("Nothing new for {} s", self.idle.as_secs()));
+            return refuse(format!("{NOTHING_NEW} {} s", self.idle.as_secs()));
         };
         let Some(piece) = piece? else {
             return Ok(None);
         };
         self.read += piece.len();
         if self.read > self.max {
-            return refuse(format!("Stream over {} bytes", self.max));
+            return refuse(format!("{LARGE_STREAM} {} bytes", self.max));
         }
         Ok(Some(piece.to_vec()))
     }
@@ -584,12 +630,54 @@ mod tests {
 
         let over = larger.stream(&post(LARGER + 1)).await.err().unwrap();
         assert_eq!(over.to_string(), "Request body over 4194304 bytes");
+        assert!(over.is_too_large() && !over.is_timeout());
         let usual = Client::build(true).unwrap();
         assert!(matches!(
             usual.fetch(&post(MAX_SENT + 1)).await,
             Err(Error::Refused(_))
         ));
         whole.assert_async().await;
+    }
+
+    #[test]
+    fn the_wait_grows_with_the_body_only_when_asked() {
+        let wait = |client: &Client, bytes| {
+            let body = Some(vec![b'x'; bytes]);
+            client.wait(&Request { body, ..get("") }).as_secs()
+        };
+        let usual = Client::new().unwrap();
+        assert_eq!((wait(&usual, 0), wait(&usual, 8 << 20)), (15, 15));
+        // 1 Mbit/s
+        let slow = Client::new().unwrap().slow_upload(125_000);
+        assert_eq!(slow.wait(&get("")), TIMEOUT);
+        assert_eq!((wait(&slow, 1), wait(&slow, 8 << 20)), (16, 83));
+        assert_eq!(wait(&slow, 32 << 20), 120);
+        assert_eq!(wait(&Client::new().unwrap().slow_upload(0), 1 << 20), 120);
+    }
+
+    /// The clock of the test jumps to the end of each wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_never_answers_is_a_timeout_after_the_whole_wait() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = Request {
+            method: Some("POST".into()),
+            body: Some(vec![b'x'; 125_000]),
+            ..get(format!("http://{}/", listener.local_addr().unwrap()))
+        };
+        let usual = Client::build(true).unwrap();
+        let slow = Client::build(true).unwrap().slow_upload(12_500);
+        for (client, wait) in [(usual, 15), (slow, 25)] {
+            let started = tokio::time::Instant::now();
+            let e = client.stream(&silent).await.err().unwrap();
+            assert_eq!(e.to_string(), format!("No answer within {wait} s"));
+            assert!(e.is_timeout() && !e.is_too_large());
+            assert_eq!(started.elapsed().as_secs(), wait);
+
+            let started = tokio::time::Instant::now();
+            let e = client.fetch(&silent).await.unwrap_err();
+            assert!(e.is_timeout(), "{e:?}");
+            assert_eq!(started.elapsed().as_secs(), wait);
+        }
     }
 
     #[tokio::test]
@@ -725,7 +813,7 @@ mod tests {
         let mut stream = client.stream(&get(url)).await.unwrap();
         let e = read_all(&mut stream).await.unwrap_err();
         assert!(
-            matches!(&e, Error::Refused(why) if why.starts_with("Nothing new")),
+            matches!(&e, Error::Refused(why) if why.starts_with("Nothing new")) && e.is_timeout(),
             "{e}"
         );
         let url = slow_server(vec![(Duration::ZERO, vec![b'x'; 20])]).await;
@@ -733,7 +821,7 @@ mod tests {
         let mut stream = client.stream(&get(url)).await.unwrap();
         let e = read_all(&mut stream).await.unwrap_err();
         assert!(
-            matches!(&e, Error::Refused(why) if why.starts_with("Stream over")),
+            matches!(&e, Error::Refused(why) if why.starts_with("Stream over")) && e.is_too_large(),
             "{e}"
         );
     }
